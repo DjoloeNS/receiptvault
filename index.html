@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ReceiptVault</title>
+<meta name="description" content="Save receipts and warranties — encrypted, on your device.">
+<meta name="theme-color" content="#4f46e5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="ReceiptVault">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- Auth (register / 2FA setup / login) -->
+<section id="auth" hidden></section>
+
+<!-- Main shell -->
+<div id="shell" hidden>
+  <header id="topbar">
+    <h1 id="title">Documents</h1>
+    <div id="topActions"></div>
+  </header>
+  <main id="view"></main>
+  <nav id="tabbar">
+    <button data-tab="documents" class="tab">
+      <svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>
+      <span>Documents</span>
+    </button>
+    <button data-tab="search" class="tab">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      <span>Search</span>
+    </button>
+    <button id="fab" aria-label="Scan document">
+      <svg viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3.2"/></svg>
+    </button>
+    <button data-tab="settings" class="tab">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      <span>Settings</span>
+    </button>
+  </nav>
+</div>
+
+<!-- Camera (default view) -->
+<section id="camera" hidden>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="qrCanvas" hidden></canvas>
+  <div class="cam-top">
+    <button id="camCancel" class="cam-text">Cancel</button>
+    <div class="seg" id="camModes">
+      <button data-mode="photo" class="on">Photo</button>
+      <button data-mode="qr">QR</button>
+    </div>
+    <button id="camManual" class="cam-text">Manual</button>
+  </div>
+  <div id="qrFrame" hidden></div>
+  <div id="camMsg"></div>
+  <div class="cam-bottom">
+    <button id="camLibrary" aria-label="Choose from photo library">
+      <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.8"/><path d="m21 15-5-5L5 21"/></svg>
+    </button>
+    <button id="shutter" aria-label="Take photo"></button>
+    <span class="cam-spacer"></span>
+  </div>
+</section>
+
+<section id="editor" class="page" hidden></section>
+<section id="detail" class="page" hidden></section>
+<section id="sub" class="page" hidden></section>
+<div id="viewer" hidden></div>
+<div id="modal" hidden></div>
+<div id="success" hidden><div class="tick"><svg viewBox="0 0 52 52"><circle cx="26" cy="26" r="24"/><path d="M14 27l8 8 16-17"/></svg></div><p>Saved</p></div>
+<div id="toast"></div>
+
+<input type="file" id="filePick" accept="image/*" multiple hidden>
+<input type="file" id="backupPick" accept=".json,.rvault,application/json,text/plain" hidden>
+
+<script src="vendor/jsQR.js"></script>
+<script src="vendor/qrcode.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
