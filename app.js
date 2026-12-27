@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'web-1.2.0';
+const APP_VERSION = 'web-1.4.0';
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const PBKDF2_ITER = 310000;
 const TYPES = [
@@ -367,6 +367,7 @@ async function putDoc(doc) {
   await idbPut('docs', { id: doc.id, ...(await encJSON(S.key, doc)) });
   const i = S.docs.findIndex(d => d.id === doc.id);
   if (i >= 0) S.docs[i] = doc; else S.docs.push(doc);
+  scheduleSync();
 }
 async function putImage(blob) {
   const id = uid();
@@ -386,6 +387,7 @@ async function deleteDoc(doc) {
   for (const id of doc.imageIds || []) { await idbDel('images', id); imgCache.delete(id); }
   await idbDel('docs', doc.id);
   S.docs = S.docs.filter(d => d.id !== doc.id);
+  if (S.cloud?.files[doc.id]) { delete S.cloud.files[doc.id]; await saveCloud(); }
 }
 
 /* ---------------- Folders ---------------- */
@@ -526,7 +528,7 @@ function parseFiscalQR(text) {
 }
 function normAmount(s) {
   s = s.replace(/\s/g, ''); const i = Math.max(s.lastIndexOf(','), s.lastIndexOf('.'));
-  s = (i > -1 && s.length - i - 1 === 2) ? s.slice(0, i).replace(/[.,]/g, '') + '.' + s.slice(i + 1) : s.replace(/[.,]/g, '');
+  s = (i > -1 && s.length - i - 1 >= 1 && s.length - i - 1 <= 2) ? s.slice(0, i).replace(/[.,]/g, '') + '.' + s.slice(i + 1) : s.replace(/[.,]/g, '');
   const n = parseFloat(s); return isFinite(n) && n > 0 ? String(n) : '';
 }
 function parseReceiptText(t) {
@@ -570,13 +572,18 @@ async function enterApp(fresh) {
   $('#auth').hidden = true; $('#auth').innerHTML = '';
   await loadDocs();
   await loadFolders();
+  await loadCloud();
+  await loadBudget();
   $('#shell').hidden = false;
   navigator.storage?.persist?.().catch(() => { });
   switchTab('documents');
+  if (S.oauth) return finishConnect();
   if (S.settings.cameraOnLaunch) openCamera('new');
+  scheduleSync(3000);
 }
 
 function switchTab(tab) {
+  $('#fab').style.display = tab === 'settings' ? 'none' : '';
   S.tab = tab;
   $$('#tabbar .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   window.scrollTo(0, 0);
@@ -585,6 +592,7 @@ function switchTab(tab) {
 function render() {
   if (S.tab === 'documents') renderDocuments();
   else if (S.tab === 'search') renderSearch();
+  else if (S.tab === 'budget') renderBudget();
   else renderSettings();
 }
 function setTop(title, actions = '') { $('#title').textContent = title; $('#topActions').innerHTML = actions; }
@@ -706,12 +714,11 @@ async function renderSettings() {
     <div class="gtitle">Storage</div>
     <div class="group">
       ${prov('#4f46e5', 'RV', 'On this device', `Encrypted · ${S.docs.length} documents${usage ? ' · ' + usage : ''}`, '<span class="tick-on">Active ✓</span>')}
-      ${prov('#3d9bf3', 'iC', 'iCloud Drive', 'Via backup → Save to Files', '<span class="v">Backup</span>')}
-      ${prov('#1fa463', 'G', 'Google Drive', 'Via backup → Save to Files / Drive app', '<span class="v">Backup</span>')}
-      ${prov('#0364b8', 'O', 'OneDrive', 'Via backup → Save to Files / OneDrive app', '<span class="v">Backup</span>')}
-      ${prov('#0061fe', 'D', 'Dropbox', 'Via backup → Save to Files / Dropbox app', '<span class="v">Backup</span>')}
     </div>
-    <p class="gnote">Documents live encrypted on this device${persisted ? ' (persistent storage granted)' : ''}. Export a backup and save it to any cloud from the share sheet.</p>
+    <p class="gnote">Documents live encrypted on this device${persisted ? ' (persistent storage granted)' : ''}.</p>
+
+    <div class="gtitle">Save copies to the cloud</div>
+    <div id="cloudBox">${cloudHTML()}</div>
 
     <div class="gtitle">Backup</div>
     <div class="group">
@@ -741,6 +748,7 @@ async function renderSettings() {
     <div class="gtitle">Danger zone</div>
     <div class="group"><button class="item danger" id="wipe">Erase all data on this device</button></div>`;
 
+  bindCloud();
   const bindToggle = (id, k) => $(id).onchange = async e => { st[k] = e.target.checked; await saveSettings(); };
   bindToggle('#sCam', 'cameraOnLaunch'); bindToggle('#sOcr', 'ocr');
   $('#sLang').onchange = async e => { st.ocrLang = e.target.value; await saveSettings(); };
@@ -783,6 +791,7 @@ async function changePassword() {
   if (!f) return;
   if (f.pw.length < 8) return toast('New password must be at least 8 characters');
   if (f.pw !== f.pw2) return toast('New passwords do not match');
+  if (S.syncing) return toast('Saving to the cloud is in progress. Try again in a moment.', 4000);
   toast('Re-encrypting… keep the app open', 60000);
   try {
     const oldKey = await deriveKey(f.old, S.account.salt);
@@ -793,6 +802,8 @@ async function changePassword() {
     const imgs = []; for (const r of await idbAll('images')) imgs.push({ id: r.id, type: r.type, ...(await encBytes(nk, await decBytes(oldKey, r))) });
     await idbPutMany('docs', docs); await idbPutMany('images', imgs);
     const fr = await idbGet('meta', 'folders'); if (fr) await idbPut('meta', await encJSON(nk, await decJSON(oldKey, fr)), 'folders');
+    const bg = await idbGet('meta', 'budget'); if (bg) await idbPut('meta', await encJSON(nk, await decJSON(oldKey, bg)), 'budget');
+    const cl = await idbGet('meta', 'cloud'); if (cl) await idbPut('meta', await encJSON(nk, await decJSON(oldKey, cl)), 'cloud');
     S.account = { ...S.account, salt, verifier: await encJSON(nk, { ok: true, email: S.account.email }), totp: await encJSON(nk, totpSec) };
     await idbPut('meta', S.account, 'account');
     const remembered = !!(await idbGet('meta', 'sessionKey').catch(() => null));
@@ -802,19 +813,23 @@ async function changePassword() {
 }
 
 /* ---------------- Backup ---------------- */
+async function buildBackup() {
+  const a = S.account;
+  const data = {
+    format: 'receiptvault-backup', version: 1, app: APP_VERSION, createdAt: new Date().toISOString(),
+    account: { email: a.email, salt: u8ToB64(a.salt), createdAt: a.createdAt, tag: a.tag, verifier: packEnc(a.verifier), totp: packEnc(a.totp) },
+    docs: (await idbAll('docs')).map(r => ({ id: r.id, ...packEnc(r) })),
+    images: (await idbAll('images')).map(r => ({ id: r.id, type: r.type, ...packEnc(r) })),
+  };
+  const fr = await idbGet('meta', 'folders'); if (fr) data.folders = packEnc(fr);
+  const bg = await idbGet('meta', 'budget'); if (bg) data.budget = packEnc(bg);
+  return { data, blob: new Blob([JSON.stringify(data)], { type: 'application/json' }) };
+}
 async function exportBackup() {
   toast('Preparing backup…', 20000);
   try {
-    const a = S.account;
-    const data = {
-      format: 'receiptvault-backup', version: 1, app: APP_VERSION, createdAt: new Date().toISOString(),
-      account: { email: a.email, salt: u8ToB64(a.salt), createdAt: a.createdAt, tag: a.tag, verifier: packEnc(a.verifier), totp: packEnc(a.totp) },
-      docs: (await idbAll('docs')).map(r => ({ id: r.id, ...packEnc(r) })),
-      images: (await idbAll('images')).map(r => ({ id: r.id, type: r.type, ...packEnc(r) })),
-    };
-    const fr = await idbGet('meta', 'folders'); if (fr) data.folders = packEnc(fr);
+    const { data, blob } = await buildBackup();
     const name = `ReceiptVault-backup-${todayISO()}.json`;
-    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
     let shared = false;
     for (const type of ['application/json', 'text/plain']) {
       const file = new File([blob], name, { type });
@@ -850,6 +865,7 @@ async function restoreFresh(data) {
   await idbPutMany('docs', data.docs.map(d => ({ id: d.id, ...unpackEnc(d) })));
   await idbPutMany('images', data.images.map(d => ({ id: d.id, type: d.type, ...unpackEnc(d) })));
   if (data.folders) await idbPut('meta', unpackEnc(data.folders), 'folders');
+  if (data.budget) await idbPut('meta', unpackEnc(data.budget), 'budget');
   S.account = unpackAccount(data.account);
   await idbPut('meta', S.account, 'account'); await idbDel('meta', 'pendingReg'); S.pendingReg = null;
   toast('Backup restored — sign in');
@@ -875,7 +891,8 @@ async function importMerge(data) {
     try { for (const f of await decJSON(srcKey, unpackEnc(data.folders))) if (!S.folders.some(x => x.id === f.id)) S.folders.push(f); await saveFolders(); }
     catch (e) { console.warn('folders import', e); }
   }
-  await loadDocs(); render();
+  if (data.budget && !S.budget) { S.budget = await decJSON(srcKey, unpackEnc(data.budget)).catch(() => null); if (S.budget) await saveBudget(); }
+  await loadDocs(); render(); scheduleSync();
   toast(`Imported ${docs.length} documents`);
 }
 
@@ -947,7 +964,7 @@ function startDraft(imgs = [], qrText = null, existing = null) {
     removedIds: [], dirty: new Set(['type', 'store', 'purchaseDate', 'expiryDate', 'expiryDateManual', 'amount']),
   } : {
     id: uid(), isNew: true, type: 'receipt', store: '', purchaseDate: t, expiryDate: addYears(t, yrs), amount: '', currency: S.settings.currency,
-    folderId: folderById(S.folder) ? S.folder : '', tags: [], notes: '', qr: null, invoiceNo: '', ocrText: '', newImages: imgs, existingImageIds: [], removedIds: [], dirty: new Set(),
+    folderId: folderById(S.folder) ? S.folder : '', tags: [], notes: '', qr: null, invoiceNo: '', ocrText: '', budgetId: '', newImages: imgs, existingImageIds: [], removedIds: [], dirty: new Set(),
   };
   if (qrText) applyQR(S.draft, qrText);
   renderEditor();
@@ -995,6 +1012,7 @@ function syncEditorFields() {
   const d = S.draft; if (!d || $('#editor').hidden) return;
   const set = (n, v) => { const el = $(`#editor [name=${n}]`); if (el && document.activeElement !== el) el.value = v ?? ''; };
   set('store', d.store); set('purchaseDate', d.purchaseDate); set('expiryDate', d.expiryDate); set('amount', d.amount); set('currency', d.currency);
+  suggestBudget(d); refreshBudgetField();
 }
 
 function renderEditor() {
@@ -1018,6 +1036,7 @@ function renderEditor() {
       <label class="field" style="flex:2"><span>Amount</span><input class="input" name="amount" inputmode="decimal" value="${esc(d.amount)}" placeholder="0"></label>
       <label class="field"><span>Currency</span><select class="input" name="currency">${curList.map(c => `<option ${d.currency === c ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
     </div>
+    <div class="field" id="edBudgetBox" hidden><span>Budget category</span><select class="input" name="budgetId" id="edBudget" aria-label="Budget category"></select><small id="edBudgetLeft" style="display:block;margin:6px 2px 0;font-size:13px"></small></div>
     <div class="field"><span>Tags</span><div class="tags" id="edTags"></div></div>
     <label class="field"><span>Notes</span><textarea class="input" name="notes" placeholder="Serial number, model, where the box is…">${esc(d.notes)}</textarea></label>
     <div class="err-text" id="edErr"></div>
@@ -1031,6 +1050,10 @@ function renderEditor() {
     const h = () => { d[el.name] = el.value; d.dirty.add(el.name); el.classList.remove('err'); };
     el.oninput = h; el.onchange = h;
   });
+  suggestBudget(d); refreshBudgetField();
+  $('#editor [name=store]').addEventListener('change', () => { suggestBudget(d); refreshBudgetField(); });
+  $('#editor [name=amount]').addEventListener('input', refreshBudgetField);
+  for (const n of ['purchaseDate', 'currency', 'budgetId']) $(`#editor [name=${n}]`).addEventListener('change', refreshBudgetField);
   let prevFolder = d.folderId || '';
   $('#edFolder').addEventListener('change', async e => {
     const sel = e.target;
@@ -1105,7 +1128,7 @@ async function saveDraft() {
     const doc = {
       id: d.id, type: d.type, store: d.store, purchaseDate: d.purchaseDate, expiryDate: d.expiryDate,
       amount: amountNorm, currency: d.currency,
-      folderId: folderById(d.folderId) ? d.folderId : null,
+      folderId: folderById(d.folderId) ? d.folderId : null, budgetId: draftCats(d).some(c => c.id === d.budgetId) ? d.budgetId : null,
       tags: d.tags, notes: (d.notes || '').trim(), qr: d.qr || null, fiscal: !!d.fiscal, invoiceNo: d.invoiceNo || '', ocrText: d.ocrText || '',
       imageIds, thumb, createdAt: old?.createdAt || Date.now(), updatedAt: Date.now(),
     };
@@ -1115,7 +1138,8 @@ async function saveDraft() {
     closeEditor();
     await showSuccess(wasNew ? 'Saved' : 'Updated');
     if (!wasNew && !$('#detail').hidden) openDetail(doc.id);
-    if (wasNew && S.tab !== 'documents') switchTab('documents'); else render();
+    if (wasNew && S.tab !== 'documents' && S.tab !== 'budget') switchTab('documents'); else render();
+    budgetToast(doc);
   } catch (x) {
     busy(b1, false); $('#edSave').disabled = false; err.textContent = 'Save failed: ' + x.message;
   }
@@ -1139,6 +1163,7 @@ function openDetail(id) {
       <div><dt>Purchase date</dt><dd>${fmtDate(d.purchaseDate)}</dd></div>
       <div><dt>Expiry date</dt><dd>${fmtDate(d.expiryDate)}</dd></div>
       ${amt ? `<div><dt>Amount</dt><dd>${esc(amt)}</dd></div>` : ''}
+      ${d.budgetId && planFor(d.purchaseDate.slice(0, 7))?.cats.find(c => c.id === d.budgetId) ? `<div><dt>Budget</dt><dd>${esc(planFor(d.purchaseDate.slice(0, 7)).cats.find(c => c.id === d.budgetId).name)}</dd></div>` : ''}
       ${d.invoiceNo ? `<div><dt>Fiscal no.</dt><dd style="font-size:13px">${esc(d.invoiceNo)}</dd></div>` : ''}
       ${d.tags?.length ? `<div><dt>Tags</dt><dd>${d.tags.map(t => `<span class="tag" style="padding-right:10px;margin:2px">${esc(t)}</span>`).join('')}</dd></div>` : ''}
       <div><dt>Added</dt><dd>${fmtDate(isoDate(new Date(d.createdAt)))}</dd></div>
@@ -1161,7 +1186,7 @@ function openDetail(id) {
   $('#dtEdit').onclick = () => startDraft([], null, d);
   $('#dtMove').onclick = () => moveToFolder(d);
   $('#dtDelete').onclick = async () => {
-    if (!(await confirmDlg('Delete document?', `“${d.store}” and its photos will be permanently deleted.`, 'Delete', true))) return;
+    if (!(await confirmDlg('Delete document?', `“${d.store}” and its photos will be permanently deleted from this app.${S.cloud?.files[d.id] ? ' The copy in your cloud folder stays.' : ''}`, 'Delete', true))) return;
     await deleteDoc(d); p.hidden = true; p.innerHTML = ''; render(); toast('Document deleted');
   };
   $('#dtShare') && ($('#dtShare').onclick = async () => {
@@ -1201,8 +1226,379 @@ function wire() {
   });
 }
 
+/* =================================================================
+ * BUDGET: a monthly amount split into categories; receipts use it up
+ * ================================================================= */
+/* S.budget: { currency, plans: { 'YYYY-MM': { total, cats: [{id, name, color, limit}] } } }. A plan holds until the next one. */
+async function loadBudget() { const r = await idbGet('meta', 'budget'); S.budget = r ? await decJSON(S.key, r).catch(() => null) : null; }
+async function saveBudget() { await idbPut('meta', await encJSON(S.key, S.budget), 'budget'); }
+const thisMonth = () => todayISO().slice(0, 7);
+const shiftMonth = (m, n) => addMonths(m + '-01', n).slice(0, 7);
+const monthName = (m, o = { month: 'long', year: 'numeric' }) => new Date(+m.slice(0, 4), +m.slice(5) - 1, 1).toLocaleDateString('en-GB', o);
+const round2 = n => Math.round(n * 100) / 100;
+function planFor(m) { const k = Object.keys(S.budget?.plans || {}).filter(x => x <= m).sort().pop(); return k ? S.budget.plans[k] : null; }
+function budgetMonth(m) {
+  const plan = planFor(m), cur = S.budget?.currency, cats = (plan?.cats || []).map(c => ({ ...c, spent: 0, docs: [] })), none = { spent: 0, docs: [] };
+  let spent = 0, otherCur = 0, noAmount = 0;
+  for (const d of S.docs) {
+    if (d.purchaseDate?.slice(0, 7) !== m) continue;
+    if (!d.amount) { noAmount++; continue; }
+    if (d.currency !== cur) { otherCur++; continue; }
+    const c = cats.find(x => x.id === d.budgetId) || none;
+    c.spent = round2(c.spent + +d.amount); c.docs.push(d); spent = round2(spent + +d.amount);
+  }
+  return { plan, cats, none, spent, left: plan ? round2(plan.total - spent) : 0, otherCur, noAmount };
+}
+const money = n => fmtAmount(n, S.budget.currency);
+const leftText = (n, short) => (n < 0 ? `${money(-n)} over` : `${money(n)} left${short ? '' : ' to spend'}`);
+function barHTML(spent, limit, color) {
+  const p = limit > 0 ? spent / limit * 100 : spent > 0 ? 100 : 0;
+  return `<div class="bbar"><i style="width:${Math.min(100, p)}%;background:${p > 100 ? 'var(--bad)' : color}"></i></div>`;
+}
+function renderBudget() {
+  const m = S.budMonth ||= thisMonth(); setTop('Budget', planFor(m) ? '<button class="link" id="bdEdit" style="padding:8px 4px">Edit</button>' : '');
+  const v = $('#view');
+  const nav = S.budget ? `<div class="bnav"><button id="bdPrev" aria-label="Previous month">‹</button><b>${monthName(m)}</b><button id="bdNext" aria-label="Next month" ${m >= thisMonth() ? 'disabled' : ''}>›</button></div>` : '';
+  const b = S.budget && budgetMonth(m);
+  if (!b?.plan) {
+    v.innerHTML = `${nav}<div class="empty">${ICON.doc}<h3>${S.budget ? 'No budget for this month' : 'Plan your month'}</h3><p>Set a monthly amount and split it, for example into food and going out. Receipts with an amount then show what is left.</p><button class="btn primary small" id="bdEdit" style="margin-top:10px">Set budget</button></div>`;
+  } else {
+    const alloc = round2(b.cats.reduce((s, c) => s + c.limit, 0)), free = round2(b.plan.total - alloc);
+    v.innerHTML = `${nav}
+      <div class="bhero"><small>${b.left < 0 ? 'Over budget' : 'Left this month'}</small><div class="big ${b.left < 0 ? 'over' : ''}">${money(Math.abs(b.left))}</div>
+        ${barHTML(b.spent, b.plan.total, 'var(--accent)')}<div class="bsub"><span>Spent ${money(b.spent)}</span><span>of ${money(b.plan.total)}</span></div></div>
+      ${b.cats.length ? `<div class="gtitle">Categories</div><div class="group">${b.cats.map(c => `<button class="item bcat" data-cat="${esc(c.id)}"><div class="bline"><span><span class="fdot" style="background:${esc(c.color)}"></span>${esc(c.name)}</span><b class="${c.spent > c.limit ? 'over' : ''}">${leftText(round2(c.limit - c.spent), true)}</b></div>${barHTML(c.spent, c.limit, esc(c.color))}<div class="bsub"><span>Spent ${money(c.spent)}</span><span>of ${money(c.limit)}</span></div></button>`).join('')}</div>` : ''}
+      ${b.none.docs.length ? `<div class="group"><button class="item" data-cat=""><span>Without a category<small style="display:block;color:var(--muted)">${b.none.docs.length} receipt${b.none.docs.length > 1 ? 's' : ''} · open to assign</small></span><span class="v">${money(b.none.spent)} ›</span></button></div>` : ''}
+      ${[free > 0 && b.cats.length ? `${money(free)} is not assigned to a category.` : '', b.noAmount ? `${b.noAmount} document${b.noAmount > 1 ? 's have' : ' has'} no amount and ${b.noAmount > 1 ? 'are' : 'is'} not counted.` : '', b.otherCur ? `${b.otherCur} in another currency ${b.otherCur > 1 ? 'are' : 'is'} not counted.` : ''].filter(Boolean).map(t => `<p class="gnote">${t}</p>`).join('')}`;
+    $$('[data-cat]', v).forEach(el => el.onclick = () => budgetDocs(m, el.dataset.cat));
+  }
+  $('#bdEdit').onclick = () => budgetEditor(m);
+  $('#bdPrev') && ($('#bdPrev').onclick = () => { S.budMonth = shiftMonth(m, -1); renderBudget(); });
+  $('#bdNext') && ($('#bdNext').onclick = () => { S.budMonth = shiftMonth(m, 1); renderBudget(); });
+}
+function budgetDocs(m, id) {
+  const b = budgetMonth(m), c = id ? b.cats.find(x => x.id === id) : { ...b.none, name: 'Without a category' };
+  const docs = [...c.docs].sort((a, z) => z.purchaseDate.localeCompare(a.purchaseDate));
+  const close = subPage(esc(c.name), `<p class="muted" style="margin:0 0 12px">${monthName(m)} · spent ${money(c.spent)}${id ? ` of ${money(c.limit)}` : ''}</p>${docs.length ? docs.map(cardHTML).join('') : '<p class="muted center">No receipts yet.</p>'}`);
+  $('#subBack').textContent = '‹ Back';
+  $$('#sub [data-open]').forEach(el => el.onclick = () => { close(); openDetail(el.dataset.open); });
+}
+function budgetEditor(m) {
+  const old = planFor(m), cur = S.budget?.currency || S.settings.currency, past = m < thisMonth();
+  const rows = (old?.cats || [{ name: 'Food' }, { name: 'Going out' }]).map((c, i) => ({ id: c.id || uid(), name: c.name, color: c.color || FOLDER_COLORS[i], limit: c.limit || '' }));
+  const show = n => (n ? Number(n).toLocaleString('sr-RS', { maximumFractionDigits: 2 }) : '');
+  const close = subPage(monthName(m, { month: 'long' }) + ' budget', `<form id="bdForm" novalidate>
+    <div class="row"><label class="field" style="flex:2"><span>Monthly budget</span><input class="input" name="total" inputmode="decimal" value="${show(old?.total)}" placeholder="60.000" autocomplete="off"></label>
+    <label class="field"><span>Currency</span><select class="input" name="currency">${[...new Set(['RSD', 'EUR', 'USD', 'CHF', 'BAM', 'HUF', cur])].map(c => `<option ${c === cur ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+    <div class="field" style="margin-bottom:6px"><span>Categories</span></div><div id="bdRows"></div>
+    <button type="button" class="btn ghost" id="bdAdd">Add category</button>
+    <p class="center small" id="bdFree" style="margin:14px 0 0"></p>
+    <div class="err-text" id="bdErr"></div><button class="btn primary">Save budget</button>
+    <p class="center small muted" style="margin-top:12px">${past ? `Changes only ${monthName(m)}.` : 'Repeats every month until you change it. Earlier months stay as they were.'}</p></form>`);
+  const F = $('#bdForm'), num = s => +normAmount(String(s || '')) || 0;
+  const sum = () => round2(rows.reduce((s, r) => s + num(r.limit), 0));
+  const calc = () => {
+    const t = num(F.total.value), a = sum(), el = $('#bdFree'), c = F.currency.value; el.style.color = t && a > t ? 'var(--bad)' : 'var(--muted)';
+    el.textContent = !t ? (a ? `Categories add up to ${fmtAmount(a, c)}` : '') : a > t ? `Categories are ${fmtAmount(round2(a - t), c)} over the monthly budget` : `${fmtAmount(round2(t - a), c)} left to assign`;
+  };
+  const draw = () => {
+    $('#bdRows').innerHTML = rows.map((r, i) => `<div class="brow"><span class="fdot" style="background:${esc(r.color)}"></span><input class="input" data-n="${i}" value="${esc(r.name)}" placeholder="Name" aria-label="Category name" autocomplete="off" maxlength="30"><input class="input" data-l="${i}" inputmode="decimal" value="${typeof r.limit === 'number' ? show(r.limit) : esc(r.limit)}" placeholder="15.000" aria-label="Amount" autocomplete="off"><button type="button" data-x="${i}" aria-label="Remove">×</button></div>`).join('');
+    $$('[data-n]', F).forEach(e => e.oninput = () => { rows[+e.dataset.n].name = e.value; });
+    $$('[data-l]', F).forEach(e => e.oninput = () => { rows[+e.dataset.l].limit = e.value; calc(); });
+    $$('[data-x]', F).forEach(e => e.onclick = () => { rows.splice(+e.dataset.x, 1); draw(); });
+    calc();
+  };
+  // Stored limits are numbers; as text they would be read with Serbian separators.
+  rows.forEach(r => { if (typeof r.limit === 'number') r.limit = show(r.limit); });
+  draw(); F.total.oninput = F.currency.onchange = calc;
+  $('#bdAdd').onclick = () => { rows.push({ id: uid(), name: '', color: FOLDER_COLORS.find(c => !rows.some(r => r.color === c)) || FOLDER_COLORS[rows.length % FOLDER_COLORS.length], limit: '' }); draw(); $$('[data-n]', F).pop().focus(); };
+  F.onsubmit = async e => {
+    e.preventDefault(); const err = $('#bdErr'); err.textContent = '';
+    const cats = rows.map(r => ({ id: r.id, name: r.name.trim(), color: r.color, limit: num(r.limit) })).filter(r => r.name || r.limit);
+    if (cats.some(c => !c.name)) return err.textContent = 'Give every category a name.';
+    if (new Set(cats.map(c => c.name.toLowerCase())).size !== cats.length) return err.textContent = 'Two categories have the same name.';
+    const a = sum(), total = num(F.total.value) || a;
+    if (!total) return err.textContent = 'Enter the monthly budget.';
+    if (a > total) return err.textContent = 'Categories add up to more than the monthly budget.';
+    const plans = { ...S.budget?.plans }, next = shiftMonth(m, 1);
+    if (past && !plans[next]) { const n = planFor(next); if (n) plans[next] = n; }
+    plans[m] = { total, cats }; S.budget = { currency: F.currency.value, plans };
+    await saveBudget(); close(); renderBudget(); toast('Budget saved');
+  };
+}
+/* ---- in the document editor ---- */
+const draftCats = d => planFor((d.purchaseDate || todayISO()).slice(0, 7))?.cats || [];
+function budgetOptions(d) {
+  return '<option value="">No category</option>' + draftCats(d).map(c => `<option value="${esc(c.id)}" ${c.id === d.budgetId ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+}
+/** Same store as before: same category, unless the user picked one. */
+function suggestBudget(d) {
+  const s = (d.store || '').trim().toLowerCase(); if (!s || d.dirty.has('budgetId')) return;
+  const prev = S.docs.filter(x => x.id !== d.id && x.budgetId && x.store.toLowerCase() === s).sort((a, b) => b.createdAt - a.createdAt)[0];
+  if (prev && draftCats(d).some(c => c.id === prev.budgetId)) d.budgetId = prev.budgetId;
+}
+function refreshBudgetField() {
+  const d = S.draft, box = $('#edBudgetBox'); if (!d || !box) return;
+  const cats = draftCats(d); box.hidden = !cats.length; if (!cats.length) return;
+  $('#edBudget').innerHTML = budgetOptions(d);
+  const c = budgetMonth(d.purchaseDate.slice(0, 7)).cats.find(x => x.id === d.budgetId), h = $('#edBudgetLeft'); h.textContent = ''; if (!c) return;
+  const own = c.docs.find(x => x.id === d.id), amt = d.currency === S.budget.currency ? +normAmount(String(d.amount || '')) || 0 : 0;
+  const left = round2(c.limit - c.spent + (own ? +own.amount : 0) - amt);
+  h.textContent = d.currency !== S.budget.currency ? `Not counted: the budget is in ${S.budget.currency}` : `${leftText(left, true)}${amt ? ' after this receipt' : ''}`; h.style.color = left < 0 ? 'var(--bad)' : 'var(--muted)';
+}
+function budgetToast(doc) {
+  if (!doc.budgetId || !doc.amount || doc.currency !== S.budget?.currency) return;
+  const m = doc.purchaseDate.slice(0, 7), c = budgetMonth(m).cats.find(x => x.id === doc.budgetId);
+  if (c) toast(`${c.name}: ${leftText(round2(c.limit - c.spent), true)}${m === thisMonth() ? '' : ' in ' + monthName(m)}`, 4000);
+}
+
+/* =================================================================
+ * CLOUD: copies of the documents in a folder the user picks
+ * ================================================================= */
+const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, '');
+const jsonBody = o => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) });
+// HTTP headers are ASCII only, so Serbian letters are escaped.
+const asciiJSON = o => JSON.stringify(o).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+const PROVIDERS = {
+  dropbox: {
+    name: 'Dropbox', ab: 'D', color: '#0061fe', idLabel: 'App key',
+    auth: 'https://www.dropbox.com/oauth2/authorize', token: 'https://api.dropboxapi.com/oauth2/token', authExtra: { token_access_type: 'offline' },
+    root: { id: '', path: '' },
+    help: ['Open <a class="link" href="https://www.dropbox.com/developers/apps/create" target="_blank" rel="noopener">dropbox.com/developers/apps/create</a> and choose <b>Scoped access</b>, then <b>Full Dropbox</b>. Any name works.',
+      'On the <b>Permissions</b> tab tick <b>files.metadata.read</b>, <b>files.content.read</b> and <b>files.content.write</b>, then press <b>Submit</b>.',
+      'On the <b>Settings</b> tab add the address below under <b>Redirect URIs</b>.', 'Copy the <b>App key</b> (not the secret) into the field below.'],
+    async who() { const r = await cloudFetch('https://api.dropboxapi.com/2/users/get_current_account', { method: 'POST' }); return (await r.json()).email; },
+    async list(f) {
+      let r = await (await cloudFetch('https://api.dropboxapi.com/2/files/list_folder', jsonBody({ path: f.path, limit: 1000 }))).json(); const out = [...r.entries];
+      while (r.has_more) { r = await (await cloudFetch('https://api.dropboxapi.com/2/files/list_folder/continue', jsonBody({ cursor: r.cursor }))).json(); out.push(...r.entries); }
+      return out.filter(e => e['.tag'] === 'folder').map(e => ({ id: e.id, path: e.path_display, name: e.name }));
+    },
+    async mkdir(f, name) { const r = await (await cloudFetch('https://api.dropboxapi.com/2/files/create_folder_v2', jsonBody({ path: f.path + '/' + name }))).json(); return { id: r.metadata.id, path: r.metadata.path_display, name: r.metadata.name }; },
+    async put(f, name, blob) {
+      const path = f.path + '/' + name;
+      await cloudFetch('https://content.dropboxapi.com/2/files/upload', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'Dropbox-API-Arg': asciiJSON({ path, mode: 'overwrite', mute: true }) }, body: blob });
+      return path;
+    },
+    async del(ref) { await cloudFetch('https://api.dropboxapi.com/2/files/delete_v2', jsonBody({ path: ref })); },
+  },
+  onedrive: {
+    name: 'OneDrive', ab: 'O', color: '#0364b8', idLabel: 'Application (client) ID',
+    auth: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize', token: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+    authExtra: { scope: 'Files.ReadWrite User.Read offline_access', response_mode: 'query' },
+    root: { id: 'root', path: '' },
+    help: ['Sign in at <a class="link" href="https://entra.microsoft.com" target="_blank" rel="noopener">entra.microsoft.com</a> and open <b>App registrations → New registration</b>. A personal account first needs its own directory (free Azure sign-up).',
+      'Under supported account types choose the option with <b>any organizational directory and personal Microsoft accounts</b>.',
+      'Under <b>Redirect URI</b> choose <b>Single-page application (SPA)</b> and paste the address below.', 'Copy the <b>Application (client) ID</b> into the field below.'],
+    async who() { const m = await (await cloudFetch('https://graph.microsoft.com/v1.0/me')).json(); return m.mail || m.userPrincipalName; },
+    async list(f) {
+      let url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(f.id)}/children?$select=id,name,folder&$top=200`; const out = [];
+      while (url) { const r = await (await cloudFetch(url)).json(); out.push(...r.value); url = r['@odata.nextLink']; }
+      return out.filter(e => e.folder).map(e => ({ id: e.id, path: f.path + '/' + e.name, name: e.name }));
+    },
+    async mkdir(f, name) { const r = await (await cloudFetch(`https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(f.id)}/children`, jsonBody({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }))).json(); return { id: r.id, path: f.path + '/' + r.name, name: r.name }; },
+    async put(f, name, blob) {
+      const r = await cloudFetch(`https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(f.id)}:/${encodeURIComponent(name)}:/content`, { method: 'PUT', headers: { 'Content-Type': blob.type || 'application/octet-stream' }, body: blob });
+      return (await r.json()).id;
+    },
+    async del(ref) { await cloudFetch(`https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(ref)}`, { method: 'DELETE' }); },
+  },
+};
+/* S.cloud: { provider, clientId, access, exp, refresh, account, folder, files: {docId: {sig, refs}}, backup, lastSync, lastBackup, needsLogin, error } */
+const cloudP = () => PROVIDERS[S.cloud.provider];
+async function loadCloud() { const r = await idbGet('meta', 'cloud'); S.cloud = r ? await decJSON(S.key, r).catch(() => null) : null; }
+async function saveCloud() { if (S.cloud) await idbPut('meta', await encJSON(S.key, S.cloud), 'cloud'); }
+
+const b64url = u8 => u8ToB64(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function startConnect(provider, clientId) {
+  const P = PROVIDERS[provider];
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48))), state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(verifier))));
+  await idbPut('meta', { provider, clientId, verifier, state, at: Date.now() }, 'oauth');
+  location.assign(P.auth + '?' + new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: REDIRECT, state, code_challenge: challenge, code_challenge_method: 'S256', ...P.authExtra }));
+}
+/** Runs once at start: takes the sign-in answer out of the address bar. */
+function takeOAuthAnswer() {
+  const q = new URLSearchParams(location.search);
+  if (!q.has('state') || !(q.has('code') || q.has('error'))) return;
+  S.oauth = { code: q.get('code'), state: q.get('state'), error: q.get('error_description') || q.get('error') };
+  history.replaceState(null, '', REDIRECT);
+}
+async function finishConnect() {
+  const a = S.oauth; S.oauth = null; const o = await idbGet('meta', 'oauth'); await idbDel('meta', 'oauth');
+  switchTab('settings');
+  if (!o || o.state !== a.state) return toast('Sign-in could not be matched. Start again from Settings.', 5000);
+  if (a.error) return toast('Not connected: ' + a.error, 6000);
+  try {
+    const same = S.cloud?.provider === o.provider ? S.cloud : null;
+    const t = await tokenCall(o.provider, { grant_type: 'authorization_code', code: a.code, client_id: o.clientId, redirect_uri: REDIRECT, code_verifier: o.verifier });
+    S.cloud = { backup: true, files: {}, folder: null, ...same, provider: o.provider, clientId: o.clientId, needsLogin: false, error: null };
+    applyToken(t);
+    const who = await cloudP().who().catch(() => '');
+    // Another account: nothing we know about the old folder applies.
+    if (same && who && same.account && who !== same.account) { S.cloud.folder = null; S.cloud.files = {}; }
+    S.cloud.account = who || S.cloud.account || '';
+    await saveCloud(); renderSettings();
+    if (S.cloud.folder) { toast(cloudP().name + ' reconnected'); syncCloud(); } else folderPicker();
+  } catch (x) { toast('Not connected: ' + x.message, 6000); renderSettings(); }
+}
+async function tokenCall(provider, params) {
+  let r; try { r = await fetch(PROVIDERS[provider].token, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(params) }); } catch { throw new Error('No connection'); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(j.error_description || j.error || 'Sign-in failed'); e.auth = r.status === 400 || r.status === 401; throw e; }
+  return j;
+}
+function applyToken(t) { S.cloud.access = t.access_token; S.cloud.exp = Date.now() + (t.expires_in || 3600) * 1000; if (t.refresh_token) S.cloud.refresh = t.refresh_token; }
+let refreshing = null;
+function refreshToken() {
+  return refreshing ||= (async () => {
+    const c = S.cloud;
+    try { const t = await tokenCall(c.provider, { grant_type: 'refresh_token', refresh_token: c.refresh, client_id: c.clientId }); if (S.cloud === c) { applyToken(t); await saveCloud(); } }
+    catch (e) { if (e.auth && S.cloud === c) { c.needsLogin = true; await saveCloud(); throw new Error('Sign in again'); } throw e; }
+  })().finally(() => { refreshing = null; });
+}
+async function cloudFetch(url, opt = {}) {
+  if (Date.now() > S.cloud.exp - 60000) await refreshToken();
+  const go = async () => { try { return await fetch(url, { ...opt, headers: { ...opt.headers, Authorization: 'Bearer ' + S.cloud.access } }); } catch { throw new Error('No connection'); } };
+  let r = await go(), body = '';
+  if (r.status === 401) { body = await r.text(); if (!/missing_scope/.test(body)) { await refreshToken(); r = await go(); body = ''; } }
+  if (r.status === 429 || r.status === 503) { await new Promise(s => setTimeout(s, Math.min(30, +r.headers.get('Retry-After') || 3) * 1000)); r = await go(); }
+  if (r.ok) return r;
+  body ||= await r.text().catch(() => '');
+  const e = new Error(/missing_scope/.test(body) ? 'Permissions are missing. Tick the files permissions in the Dropbox console, press Submit, then reconnect.'
+    : /insufficient_space|quotaLimitReached/.test(body) ? 'Your cloud storage is full' : /conflict|nameAlreadyExists/.test(body) && r.status === 409 && !/not_found/.test(body) ? 'That name already exists' : `${cloudP().name} error ${r.status}`);
+  e.missing = r.status === 404 || /not_found/.test(body); throw e;
+}
+
+/* ---- what gets saved ---- */
+const docSig = d => [d.updatedAt, ...(d.imageIds || [])].join('|');
+function cloudBase(d) {
+  const store = d.store.replace(/[\\/:*?"<>|#%\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).replace(/[. ]+$/, '') || 'Document';
+  return `${d.purchaseDate} ${store} ${typeLabel(d.type)} ${String(d.id).replace(/[^a-z0-9]/gi, '').slice(-6)}`;
+}
+async function docFiles(d) {
+  const base = cloudBase(d), out = [];
+  for (const [i, id] of (d.imageIds || []).entries()) { const b = await getImageBlob(id); if (b) out.push({ name: `${base}${i ? '-' + (i + 1) : ''}.${b.type === 'image/png' ? 'png' : 'jpg'}`, blob: b }); }
+  if (!out.length) out.push({ name: base + '.txt', blob: new Blob([[`Store: ${d.store}`, `Type: ${typeLabel(d.type)}`, `Purchase date: ${d.purchaseDate}`, `Expiry date: ${d.expiryDate}`, d.amount ? `Amount: ${d.amount} ${d.currency}` : '', d.invoiceNo ? `Fiscal no.: ${d.invoiceNo}` : '', d.qr ? `QR: ${d.qr}` : '', d.notes ? `Notes: ${d.notes}` : ''].filter(Boolean).join('\n')], { type: 'text/plain' }) });
+  return out;
+}
+const cloudPending = () => (S.cloud?.folder ? S.docs.filter(d => S.cloud.files[d.id]?.sig !== docSig(d)) : []);
+function scheduleSync(ms = 1500) { if (!S.cloud?.folder || S.cloud.needsLogin) return; clearTimeout(scheduleSync._t); scheduleSync._t = setTimeout(() => syncCloud(), ms); }
+async function syncCloud(manual = false) {
+  const c = S.cloud; if (!c?.folder || !S.key) return;
+  if (S.syncing) { S.syncAgain = true; return; }
+  S.syncing = true; const folder = c.folder, live = () => S.cloud === c && c.folder === folder; let sent = 0; refreshCloudRow();
+  try {
+    for (const d of cloudPending()) {
+      const old = c.files[d.id]?.refs || [], refs = [], P = PROVIDERS[c.provider];
+      for (const f of await docFiles(d)) { if (!live()) return; refs.push(await P.put(folder, f.name, f.blob)); }
+      if (!live()) return;
+      // Only files this app created itself, after a rename or a removed photo.
+      for (const ref of old) if (!refs.includes(ref)) await P.del(ref).catch(e => { if (!e.missing) throw e; });
+      c.files[d.id] = { sig: docSig(d), refs }; sent++; await saveCloud();
+    }
+    if (c.backup && live() && S.docs.length && (manual || Date.now() - (c.lastBackup || 0) > 864e5)) {
+      // Name is tied to this account, so a new account never overwrites an older backup.
+      const n = `ReceiptVault-backup-${isoDate(new Date(S.account.createdAt))}-${String(S.account.createdAt).slice(-5)}.json`;
+      await PROVIDERS[c.provider].put(folder, n, (await buildBackup()).blob); c.lastBackup = Date.now();
+    }
+    if (!live()) return;
+    c.lastSync = Date.now(); c.error = null; await saveCloud();
+    if (manual || sent) toast(sent ? `${sent} document${sent > 1 ? 's' : ''} saved to ${PROVIDERS[c.provider].name}` : 'Everything is saved');
+  } catch (x) {
+    if (live()) { c.error = x.missing ? 'The folder was not found. Choose it again.' : x.message; await saveCloud(); toast(`${PROVIDERS[c.provider].name}: ${c.error}`, 5000); }
+  } finally { S.syncing = false; refreshCloudRow(); if (S.syncAgain) { S.syncAgain = false; scheduleSync(300); } }
+}
+function refreshCloudRow() { if (S.tab === 'settings' && $('#cloudBox')) { $('#cloudBox').innerHTML = cloudHTML(); bindCloud(); } }
+
+/* ---- Settings section ---- */
+function cloudHTML() {
+  const c = S.cloud, row = (P, sub, right, attr) => `<button class="item" ${attr}><div class="prov"><span class="pi" style="background:${P.color}">${P.ab}</span><div>${P.name}<small>${sub}</small></div></div>${right}</button>`;
+  const files = row({ name: 'iCloud Drive / Files', ab: 'iC', color: '#3d9bf3' }, 'Save photos by hand to any folder', '<span class="v">Save…</span>', 'id="filesSave"');
+  if (!c) return `<div class="group">${Object.entries(PROVIDERS).map(([k, P]) => row(P, 'Automatic, to a folder you choose', '<span class="tick-on">Connect</span>', `data-connect="${k}"`)).join('')}${files}</div>
+    <p class="gnote">Photos are copied automatically once a service is connected. iCloud doesn't let web apps save automatically.</p>`;
+  const P = cloudP(), left = cloudPending().length;
+  const status = c.needsLogin ? '<span class="v" style="color:var(--bad)">Sign in again</span>' : S.syncing ? '<span class="v">Saving…</span>' : c.error ? `<span class="v" style="color:var(--bad)">${esc(c.error)}</span>` : !c.folder ? '<span class="v">Choose a folder</span>' : left ? `<span class="v">${left} waiting</span>` : '<span class="v" style="color:var(--ok)">All saved ✓</span>';
+  return `<div class="group">
+    <div class="item"><div class="prov"><span class="pi" style="background:${P.color}">${P.ab}</span><div>${P.name}<small>${esc(c.account || 'Connected')}</small></div></div><span class="tick-on">Connected ✓</span></div>
+    ${c.needsLogin ? '<button class="item" id="clAgain"><span style="color:var(--accent);font-weight:600">Sign in again</span><span class="v">›</span></button>' : `<button class="item" id="clFolder"><span>Folder</span><span class="v" style="overflow-wrap:anywhere">${c.folder ? esc(c.folder.path || '/ (top level)') : 'Choose'} ›</span></button>`}
+    <button class="item" id="clSync"><span>Save now</span>${status}</button>
+    <div class="item"><span>Encrypted backup too<small style="display:block;color:var(--muted)">Once a day, needed to restore the app</small></span><label class="switch"><input type="checkbox" id="clBk" ${c.backup ? 'checked' : ''}><span></span></label></div>
+    <button class="item danger" id="clOff">Disconnect ${P.name}</button>${files}</div>
+    <p class="gnote">New and changed documents are saved while the app is open. Photos in the folder are ordinary, unencrypted files. Deleting a document here keeps its copy there.</p>`;
+}
+function bindCloud() {
+  $$('[data-connect]').forEach(b => b.onclick = () => connectPage(b.dataset.connect));
+  $('#filesSave').onclick = saveToFiles;
+  $('#clAgain') && ($('#clAgain').onclick = () => startConnect(S.cloud.provider, S.cloud.clientId));
+  $('#clFolder') && ($('#clFolder').onclick = () => folderPicker());
+  if (!S.cloud) return;
+  $('#clSync').onclick = () => (S.cloud.needsLogin ? startConnect(S.cloud.provider, S.cloud.clientId) : S.cloud.folder ? syncCloud(true) : folderPicker());
+  $('#clBk').onchange = async e => { S.cloud.backup = e.target.checked; await saveCloud(); };
+  $('#clOff').onclick = async () => {
+    if (!(await confirmDlg('Disconnect?', 'Files already saved in the cloud stay there. New documents will only be on this device.', 'Disconnect', true))) return;
+    S.cloud = null; await idbDel('meta', 'cloud'); refreshCloudRow();
+  };
+}
+function subPage(title, body) {
+  const p = $('#sub'); p.innerHTML = `<div class="pbar"><button class="l" id="subBack">Cancel</button><h2>${title}</h2><span></span></div><div class="pbody">${body}</div>`;
+  p.hidden = false; p.scrollTop = 0; const close = () => { p.hidden = true; p.innerHTML = ''; }; $('#subBack').onclick = close; return close;
+}
+function connectPage(k) {
+  const P = PROVIDERS[k], saved = S.settings.clientIds?.[k] || '';
+  subPage(P.name, `<h2 style="font-size:22px;margin:0 0 6px">Connect ${P.name}</h2>
+    <p class="muted" style="margin:0 0 12px">One-time setup, easiest on a computer. It creates your own private link between ReceiptVault and ${P.name}.</p>
+    <ol style="padding-left:20px;margin:0 0 14px;line-height:1.5">${P.help.map(h => `<li style="margin-bottom:8px">${h}</li>`).join('')}</ol>
+    <p class="small muted" style="margin:0 0 6px">Redirect address:</p>
+    <div class="secret" id="redir" style="letter-spacing:0;font-size:13px">${esc(REDIRECT)}</div>
+    <button class="btn ghost small" id="copyRedir" style="display:flex;margin:0 auto 18px">Copy address</button>
+    <form id="cidForm"><label class="field"><span>${P.idLabel}</span><input class="input" name="cid" value="${esc(saved)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+    <div class="err-text" id="cidErr"></div><button class="btn primary" id="cidGo">Sign in to ${P.name}</button></form>`);
+  $('#copyRedir').onclick = async () => { try { await navigator.clipboard.writeText(REDIRECT); toast('Address copied'); } catch { toast('Copy failed — select the address manually'); } };
+  $('#cidForm').onsubmit = async e => {
+    e.preventDefault(); const id = e.target.cid.value.trim();
+    if (!/^[\w-]{8,80}$/.test(id)) return $('#cidErr').textContent = `Paste the ${P.idLabel} from step 4.`;
+    S.settings.clientIds = { ...S.settings.clientIds, [k]: id }; await saveSettings();
+    busy($('#cidGo'), true, 'Opening…'); startConnect(k, id);
+  };
+}
+async function folderPicker(trail = [{ ...cloudP().root, name: cloudP().name }]) {
+  const P = cloudP(), cur = trail[trail.length - 1];
+  const close = subPage('Choose folder', `<p class="muted" style="margin:0 0 10px;overflow-wrap:anywhere">${trail.map(t => esc(t.name)).join(' › ')}</p>
+    <div class="group" id="fpList"><div class="item"><span class="spin"></span></div></div>
+    <button class="btn ghost" id="fpNew" style="margin:8px 0">New folder here</button>
+    <button class="btn primary" id="fpUse">${trail.length > 1 ? `Save to “${esc(cur.name)}”` : 'Save to top level'}</button>`);
+  $('#fpNew').onclick = async () => {
+    const f = await promptDlg('New folder', `Inside ${cur.name}`, [{ name: 'n', label: 'Folder name', placeholder: 'Računi' }]); const n = f?.n?.trim(); if (!n) return;
+    if (/[\\/:*?"<>|]/.test(n)) return toast('A folder name can\'t contain \\ / : * ? " < > |', 4000);
+    try { folderPicker([...trail, await P.mkdir(cur, n)]); } catch (x) { toast(x.message, 5000); }
+  };
+  $('#fpUse').onclick = async () => {
+    if (S.cloud.folder?.id !== cur.id || S.cloud.folder?.path !== cur.path) { S.cloud.folder = { id: cur.id, path: cur.path, name: cur.name }; S.cloud.files = {}; S.cloud.lastBackup = 0; }
+    S.cloud.error = null; await saveCloud(); close(); renderSettings(); syncCloud(true);
+  };
+  const list = $('#fpList');
+  try {
+    const fs = (await P.list(cur)).sort((a, b) => a.name.localeCompare(b.name, 'sr')); if (!list.isConnected) return;
+    list.innerHTML = (trail.length > 1 ? '<button class="item" data-up><span>‹ Up one level</span></button>' : '') + fs.map((f, i) => `<button class="item" data-i="${i}"><span>${esc(f.name)}</span><span class="v">›</span></button>`).join('') || '<div class="item"><span class="muted">No folders here</span></div>';
+    $$('[data-i]', list).forEach(b => b.onclick = () => folderPicker([...trail, fs[+b.dataset.i]]));
+    $('[data-up]', list) && ($('[data-up]', list).onclick = () => folderPicker(trail.slice(0, -1)));
+  } catch (x) { if (list.isConnected) list.innerHTML = `<div class="item"><span style="color:var(--bad)">${esc(x.message)}</span></div>`; }
+}
+/** iCloud and anything else in the Files app: the system sheet asks for the folder. */
+async function saveToFiles() {
+  if (!S.docs.length) return toast('No documents yet');
+  toast('Preparing…', 20000); const files = [];
+  try { for (const d of S.docs) for (const f of await docFiles(d)) files.push(new File([f.blob], f.name, { type: f.blob.type })); } catch (x) { return toast('Failed: ' + x.message); }
+  toast('Ready', 500);
+  if (!navigator.canShare?.({ files })) return toast('This browser can\'t save to Files. Open the app on your iPhone.', 5000);
+  // A fresh tap is needed: iOS refuses to share long after the first one.
+  if (!(await confirmDlg('Save to Files', `${files.length} file${files.length > 1 ? 's' : ''} ready. In the next menu choose “Save to Files”, then the iCloud Drive folder you want.`, 'Continue'))) return;
+  navigator.share({ files }).catch(e => { if (e.name !== 'AbortError') toast('Saving failed'); });
+}
+
 async function boot() {
-  wire();
+  wire(); takeOAuthAnswer();
+  addEventListener('online', () => scheduleSync());
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
   
   if (!window.crypto?.subtle) { showAuth(`${brand('')}<div class="note warn">ReceiptVault needs a secure (https) connection. Open it via its https:// address.</div>`); return; }
@@ -1210,6 +1606,7 @@ async function boot() {
   S.account = await idbGet('meta', 'account');
   if (!S.account) {
     S.pendingReg = await loadPendingReg();
+    if (S.oauth) toast('Signed in, but in a different window. Open ReceiptVault from its home-screen icon and connect from there.', 9000);
     return S.pendingReg ? showTotpSetup(true) : showRegister();
   }
   let k = null; try { k = await idbGet('meta', 'sessionKey'); } catch { }

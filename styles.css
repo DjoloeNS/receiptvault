@@ -225,3 +225,23 @@ a.btn{color:var(--accent);text-align:center}
 .actions .btn svg{width:20px;height:20px}
 
 .tag2fa{font-family:ui-monospace,Menlo,monospace;letter-spacing:1px}
+
+/* ---------- Budget ---------- */
+.bnav{display:flex;align-items:center;justify-content:space-between;margin:2px 0 12px}
+.bnav button{width:44px;height:44px;font-size:26px;color:var(--accent);line-height:1}
+.bnav button:disabled{opacity:.25}
+.bhero{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px 16px}
+.bhero small{color:var(--muted);font-size:14px}
+.bhero .big{font-size:34px;font-weight:700;letter-spacing:-.5px;margin:2px 0 12px;overflow-wrap:anywhere}
+.over{color:var(--bad)}
+.bbar{height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.bbar i{display:block;height:100%;border-radius:4px}
+.bsub{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--muted);margin-top:6px}
+.item.bcat{display:block}
+.bline{display:flex;justify-content:space-between;gap:12px;margin-bottom:8px}
+.bline>span{overflow-wrap:anywhere}
+.brow{display:flex;align-items:center;gap:8px;margin:0 0 10px}
+.brow .fdot{flex:none;margin:0}
+.brow .input{min-width:0;flex:1}
+.brow button{flex:none;width:36px;height:44px;font-size:22px;color:var(--muted)}
+#edBudgetBox[hidden]{display:none}
