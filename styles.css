@@ -223,3 +223,5 @@ a.btn{color:var(--accent);text-align:center}
 .sw.on{box-shadow:0 0 0 2px var(--text)}
 .fdot{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px}
 .actions .btn svg{width:20px;height:20px}
+
+.tag2fa{font-family:ui-monospace,Menlo,monospace;letter-spacing:1px}

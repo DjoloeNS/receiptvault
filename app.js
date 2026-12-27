@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'web-1.1.0';
+const APP_VERSION = 'web-1.2.0';
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const PBKDF2_ITER = 310000;
 const TYPES = [
@@ -123,6 +123,12 @@ async function verifyTotp(secretB32, code) {
   return false;
 }
 
+/** Entry id shown both here and in the authenticator, so old entries can be told apart. */
+const newTag = () => b32enc(crypto.getRandomValues(new Uint8Array(5))).slice(0, 4);
+const newRecovery = () => Array.from({ length: 8 }, () => b32enc(crypto.getRandomValues(new Uint8Array(5))).replace(/^(.{4})/, '$1-'));
+const normRecovery = c => String(c).toUpperCase().replace(/[^A-Z0-9]/g, '');
+const newTotp = () => ({ secret: b32enc(crypto.getRandomValues(new Uint8Array(20))), tag: newTag(), recovery: newRecovery() });
+
 /* ---------------- State ---------------- */
 const S = {
   key: null, account: null, settings: { ...DEFAULT_SETTINGS }, docs: [],
@@ -203,33 +209,49 @@ function showRegister() {
     try {
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const key = await deriveKey(f.pw, salt);
-      const secret = b32enc(crypto.getRandomValues(new Uint8Array(20)));
-      S.pendingReg = { email: f.email, salt, key, secret };
+      // Same email as an unfinished setup: keep its secret, so the entry already in the authenticator stays valid.
+      const prev = S.pendingReg || await loadPendingReg();
+      const t = prev && prev.email === f.email ? prev.totp : newTotp();
+      S.pendingReg = { email: f.email, salt, key, totp: t };
+      await idbPut('meta', { email: f.email, salt, key, totp: await encJSON(key, t) }, 'pendingReg');
       showTotpSetup();
     } catch (x) { busy(btn, false); err.textContent = 'Could not create account: ' + x.message; }
   };
   $('#restoreBtn').onclick = () => pickBackup('fresh');
 }
 
-function totpURI(email, secret) {
-  return `otpauth://totp/${encodeURIComponent('ReceiptVault:' + email)}?secret=${secret}&issuer=ReceiptVault&algorithm=SHA1&digits=6&period=30`;
+/** iOS may close the app while the user is in the authenticator; the unfinished setup survives that. */
+async function loadPendingReg() {
+  try { const p = await idbGet('meta', 'pendingReg'); return p ? { ...p, totp: await decJSON(p.key, p.totp) } : null; }
+  catch { return null; }
+}
+
+function totpURI(email, secret, tag) {
+  return `otpauth://totp/${encodeURIComponent(`ReceiptVault:${email} (${tag})`)}?secret=${secret}&issuer=ReceiptVault&algorithm=SHA1&digits=6&period=30`;
 }
 function qrDataURL(text) { const q = qrcode(0, 'M'); q.addData(text); q.make(); return q.createDataURL(6, 2); }
 
+function qrBox(uri) {
+  try { return `<div class="qrbox"><img alt="2FA QR code" src="${qrDataURL(uri)}"></div>`; }
+  catch (e) { console.warn('QR library missing', e); return '<p class="center small muted">QR code is unavailable — use the button above or the key below.</p>'; }
+}
+
 /** mode: 'register' (uses S.pendingReg) or 'reset' (existing account, in sub page) */
-function totpSetupHTML(email, secret, title, isReg) {
-  const uri = totpURI(email, secret);
+function totpSetupHTML(email, { secret, tag }, title, isReg, resumed) {
+  const uri = totpURI(email, secret, tag);
   return `${isReg ? '<div class="steps"><i class="on"></i><i class="on"></i></div>' : ''}
     <h2 style="font-size:22px;margin:0 0 6px">${title}</h2>
     <p class="muted" style="margin:0 0 16px">Two-factor authentication is required. Add ReceiptVault to an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, iPhone Passwords…).</p>
+    ${resumed ? '<div class="note"><b>Welcome back.</b> Your setup was kept. If you already added the entry below, just type its code.</div>' : ''}
+    <div class="note">Use the code from the entry marked <b class="tag2fa">${esc(tag)}</b>. Older ReceiptVault entries in your authenticator no longer work and can be deleted.</div>
     <a class="btn ghost" href="${esc(uri)}" style="text-decoration:none;margin:0 0 12px">Open in authenticator app on this phone</a>
     <p class="center small muted" style="margin:0 0 10px">…or scan from another device:</p>
-    <div class="qrbox"><img alt="2FA QR code" src="${qrDataURL(uri)}"></div>
+    ${qrBox(uri)}
     <p class="center small muted" style="margin:0 0 6px">…or enter the key manually:</p>
     <div class="secret" id="secretTxt">${secret.replace(/(.{4})/g, '$1 ').trim()}</div>
     <button class="btn ghost small" id="copySecret" style="display:flex;margin:0 auto 18px">Copy key</button>
     <form id="totpForm">
-      <label class="field"><span>6-digit code from the app</span><input class="input code-input" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" required></label>
+      <label class="field"><span>6-digit code from the app</span><input class="input code-input" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" required></label>
       <div class="err-text" id="totpErr"></div>
       <button class="btn primary" id="totpBtn">Verify &amp; enable</button>
     </form>
@@ -239,25 +261,50 @@ function bindCopySecret(secret) {
   $('#copySecret').onclick = async () => { try { await navigator.clipboard.writeText(secret); toast('Key copied'); } catch { toast('Copy failed — select the key manually'); } };
 }
 
-function showTotpSetup() {
+function showTotpSetup(resumed = false) {
   const p = S.pendingReg;
-  showAuth(totpSetupHTML(p.email, p.secret, 'Set up two-factor authentication', true));
-  bindCopySecret(p.secret);
-  $('#backReg').onclick = () => { S.pendingReg = null; showRegister(); };
+  showAuth(totpSetupHTML(p.email, p.totp, 'Set up two-factor authentication', true, resumed));
+  bindCopySecret(p.totp.secret);
+  $('#backReg').onclick = () => showRegister();
   $('#totpForm').onsubmit = async e => {
     e.preventDefault(); const code = e.target.code.value; const err = $('#totpErr');
-    if (!(await verifyTotp(p.secret, code))) { err.textContent = 'Code is not valid. Check the app and your phone\'s time.'; return; }
+    if (!(await verifyTotp(p.totp.secret, code))) { err.textContent = `Code is not valid. Use the entry marked ${p.totp.tag} and enter the code before it changes.`; return; }
     const btn = $('#totpBtn'); busy(btn, true, 'Creating account…');
     const account = {
       email: p.email, salt: p.salt, createdAt: Date.now(),
       verifier: await encJSON(p.key, { ok: true, email: p.email }),
-      totp: await encJSON(p.key, { secret: p.secret }),
+      tag: p.totp.tag, totp: await encJSON(p.key, p.totp),
     };
     await idbPut('meta', account, 'account');
+    await idbDel('meta', 'pendingReg');
     S.account = account; S.key = p.key; S.pendingReg = null;
     await rememberKey(true);
-    enterApp(true);
+    showAuth(recoveryHTML(p.totp.recovery, 'Save your recovery codes') + '<button class="btn primary" id="recDone">I saved them — continue</button>');
+    bindRecovery(p.totp.recovery);
+    $('#recDone').onclick = () => enterApp(true);
   };
+}
+
+function recoveryHTML(codes, title) {
+  return `<h2 style="font-size:22px;margin:0 0 6px">${title}</h2>
+    <p class="muted" style="margin:0 0 16px">If your authenticator stops working, one of these codes signs you in instead. Each works once. Keep them outside this app. You still need your password.</p>
+    <div class="secret" id="recCodes" style="white-space:pre-line;line-height:1.9">${codes.map(esc).join('\n')}</div>
+    <button class="btn ghost small" id="copyRec" style="display:flex;margin:0 auto 18px">Copy codes</button>`;
+}
+function bindRecovery(codes) {
+  $('#copyRec').onclick = async () => { try { await navigator.clipboard.writeText('ReceiptVault recovery codes\n' + codes.join('\n')); toast('Codes copied'); } catch { toast('Copy failed — write the codes down'); } };
+}
+async function saveTotp(key, t) {
+  S.account = { ...S.account, tag: t.tag, totp: await encJSON(key, t) };
+  await idbPut('meta', S.account, 'account');
+}
+async function showRecoveryCodes() {
+  const t = await decJSON(S.key, S.account.totp);
+  if (!t.recovery?.length) { t.recovery = newRecovery(); await saveTotp(S.key, t); }
+  const p = $('#sub');
+  p.innerHTML = `<div class="pbar"><button class="l" id="subBack">Back</button><h2>Recovery codes</h2><span></span></div><div class="pbody">${recoveryHTML(t.recovery, 'Recovery codes')}</div>`;
+  p.hidden = false; p.scrollTop = 0; bindRecovery(t.recovery);
+  $('#subBack').onclick = () => { p.hidden = true; p.innerHTML = ''; };
 }
 
 async function rememberKey(on) {
@@ -270,14 +317,19 @@ function showLogin() {
     <form id="loginForm" novalidate>
       <label class="field"><span>Email</span><input class="input" name="email" type="email" autocomplete="username" inputmode="email" value="${esc(S.account.email)}" required></label>
       <label class="field"><span>Password</span><input class="input" name="pw" type="password" autocomplete="current-password" required></label>
-      <label class="field"><span>Authenticator code</span><input class="input code-input" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" required></label>
+      <label class="field"><span id="codeLbl">Authenticator code${S.account.tag ? ` (entry ${esc(S.account.tag)})` : ''}</span><input class="input code-input" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" required></label>
+      <p style="margin:-4px 0 12px"><button type="button" class="link small" id="useRec">Use a recovery code instead</button></p>
       <label class="check"><input type="checkbox" name="remember" checked> Stay signed in on this device</label>
       <div class="err-text" id="loginErr"></div>
       <button class="btn primary" id="loginBtn">Sign in</button>
     </form>
     <p class="center small muted" style="margin-top:22px">Forgot your password? Data is encrypted with it and can't be recovered.<br>
     <button class="link" id="wipeBtn">Erase this device &amp; start over</button></p>`);
-  setTimeout(() => $('#loginForm [name=pw]').focus(), 200);
+  setTimeout(() => $('#loginForm [name=pw]')?.focus(), 200);
+  $('#useRec').onclick = e => {
+    const c = $('#loginForm [name=code]'); c.value = ''; c.inputMode = 'text'; c.autocomplete = 'off'; c.autocapitalize = 'characters';
+    $('#codeLbl').textContent = 'Recovery code'; e.target.parentNode.remove(); c.focus();
+  };
   $('#loginForm').onsubmit = async e => {
     e.preventDefault(); const f = Object.fromEntries(new FormData(e.target)); const err = $('#loginErr'); const btn = $('#loginBtn');
     if (f.email.trim().toLowerCase() !== S.account.email) return err.textContent = 'No account with this email on this device.';
@@ -285,10 +337,13 @@ function showLogin() {
     try {
       const key = await deriveKey(f.pw, S.account.salt);
       try { await decJSON(key, S.account.verifier); } catch { throw new Error('Wrong password.'); }
-      const { secret } = await decJSON(key, S.account.totp);
-      if (!(await verifyTotp(secret, f.code))) throw new Error('Authenticator code is not valid.');
+      const t = await decJSON(key, S.account.totp);
+      const rec = (t.recovery || []).findIndex(c => normRecovery(c) === normRecovery(f.code));
+      if (rec < 0 && !(await verifyTotp(t.secret, f.code))) throw new Error(`Code is not valid. ${t.tag ? `Use the entry marked ${t.tag}` : 'Use the newest ReceiptVault entry'} in your authenticator, or a recovery code.`);
+      if (rec >= 0) { t.recovery.splice(rec, 1); await saveTotp(key, t); }
       S.key = key; await rememberKey(!!f.remember);
-      enterApp(true);
+      await enterApp(true);
+      if (rec >= 0) toast('Recovery code used. Set up a new authenticator in Settings.', 6000);
     } catch (x) { busy(btn, false); err.textContent = x.message; }
   };
   $('#wipeBtn').onclick = wipeEverything;
@@ -643,6 +698,7 @@ async function renderSettings() {
       <div class="item"><span>Email</span><span class="v">${esc(S.account.email)}</span></div>
       <div class="item"><span>Two-factor authentication</span><span class="v" style="color:var(--ok);font-weight:600">On</span></div>
       <button class="item" id="reset2fa"><span>Move 2FA to a new authenticator</span><span class="v">›</span></button>
+      <button class="item" id="recBtn"><span>Recovery codes</span><span class="v">›</span></button>
       <button class="item" id="chpw"><span>Change password</span><span class="v">›</span></button>
       <button class="item" id="logout"><span>Sign out</span><span class="v">›</span></button>
     </div>
@@ -695,13 +751,18 @@ async function renderSettings() {
   $('#logout').onclick = async () => { if (await confirmDlg('Sign out?', 'You will need your password and an authenticator code to sign in again.', 'Sign out')) { await rememberKey(false); location.reload(); } };
   $('#wipe').onclick = wipeEverything;
   $('#reset2fa').onclick = reset2FA;
+  $('#recBtn').onclick = showRecoveryCodes;
   $('#chpw').onclick = changePassword;
 }
 
 async function reset2FA() {
-  const secret = b32enc(crypto.getRandomValues(new Uint8Array(20)));
+  // Reuse an unfinished change, for the same reason as in registration.
+  const pend = await idbGet('meta', 'pendingReset'); let t = null;
+  if (pend) try { t = await decJSON(S.key, pend); } catch { }
+  if (!t) { t = newTotp(); await idbPut('meta', await encJSON(S.key, t), 'pendingReset'); }
+  const { secret } = t;
   const p = $('#sub');
-  p.innerHTML = `<div class="pbar"><button class="l" id="subBack">Cancel</button><h2>Two-factor</h2><span></span></div><div class="pbody">${totpSetupHTML(S.account.email, secret, 'New authenticator', false)}
+  p.innerHTML = `<div class="pbar"><button class="l" id="subBack">Cancel</button><h2>Two-factor</h2><span></span></div><div class="pbody">${totpSetupHTML(S.account.email, t, 'New authenticator', false)}
     <p class="small muted">Your old authenticator entry stops working once you verify the new one.</p></div>`;
   p.hidden = false; p.scrollTop = 0;
   bindCopySecret(secret);
@@ -709,9 +770,8 @@ async function reset2FA() {
   $('#totpForm').onsubmit = async e => {
     e.preventDefault();
     if (!(await verifyTotp(secret, e.target.code.value))) { $('#totpErr').textContent = 'Code is not valid.'; return; }
-    S.account.totp = await encJSON(S.key, { secret });
-    await idbPut('meta', S.account, 'account');
-    p.hidden = true; p.innerHTML = ''; toast('Two-factor moved to the new authenticator');
+    await saveTotp(S.key, t); await idbDel('meta', 'pendingReset');
+    await showRecoveryCodes(); toast('Two-factor moved. Save the new recovery codes.', 4000);
   };
 }
 
@@ -748,7 +808,7 @@ async function exportBackup() {
     const a = S.account;
     const data = {
       format: 'receiptvault-backup', version: 1, app: APP_VERSION, createdAt: new Date().toISOString(),
-      account: { email: a.email, salt: u8ToB64(a.salt), createdAt: a.createdAt, verifier: packEnc(a.verifier), totp: packEnc(a.totp) },
+      account: { email: a.email, salt: u8ToB64(a.salt), createdAt: a.createdAt, tag: a.tag, verifier: packEnc(a.verifier), totp: packEnc(a.totp) },
       docs: (await idbAll('docs')).map(r => ({ id: r.id, ...packEnc(r) })),
       images: (await idbAll('images')).map(r => ({ id: r.id, type: r.type, ...packEnc(r) })),
     };
@@ -783,7 +843,7 @@ function pickBackup(mode) {
   };
   inp.click();
 }
-const unpackAccount = a => ({ email: a.email, salt: b64ToU8(a.salt), createdAt: a.createdAt, verifier: unpackEnc(a.verifier), totp: unpackEnc(a.totp) });
+const unpackAccount = a => ({ email: a.email, salt: b64ToU8(a.salt), createdAt: a.createdAt, tag: a.tag, verifier: unpackEnc(a.verifier), totp: unpackEnc(a.totp) });
 
 async function restoreFresh(data) {
   if (!(await confirmDlg('Restore backup?', `Account ${data.account.email} with ${data.docs.length} documents will be restored. You'll sign in with that account's password and authenticator.`, 'Restore'))) return;
@@ -791,7 +851,7 @@ async function restoreFresh(data) {
   await idbPutMany('images', data.images.map(d => ({ id: d.id, type: d.type, ...unpackEnc(d) })));
   if (data.folders) await idbPut('meta', unpackEnc(data.folders), 'folders');
   S.account = unpackAccount(data.account);
-  await idbPut('meta', S.account, 'account');
+  await idbPut('meta', S.account, 'account'); await idbDel('meta', 'pendingReg'); S.pendingReg = null;
   toast('Backup restored — sign in');
   showLogin();
 }
@@ -1144,14 +1204,19 @@ function wire() {
 async function boot() {
   wire();
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
+  
   if (!window.crypto?.subtle) { showAuth(`${brand('')}<div class="note warn">ReceiptVault needs a secure (https) connection. Open it via its https:// address.</div>`); return; }
   S.settings = { ...DEFAULT_SETTINGS, ...((await idbGet('meta', 'settings')) || {}) };
   S.account = await idbGet('meta', 'account');
-  if (!S.account) return showRegister();
+  if (!S.account) {
+    S.pendingReg = await loadPendingReg();
+    return S.pendingReg ? showTotpSetup(true) : showRegister();
+  }
   let k = null; try { k = await idbGet('meta', 'sessionKey'); } catch { }
   if (k) { try { await decJSON(k, S.account.verifier); S.key = k; return enterApp(false); } catch { await rememberKey(false); } }
   showLogin();
 }
+
 boot().catch(e => { console.error(e); document.body.insertAdjacentHTML('afterbegin', `<p style="padding:20px;color:#d93025">Startup error: ${esc(e.message)}</p>`); });
 
 // exposed for automated testing / debugging

@@ -1,11 +1,11 @@
 /* ReceiptVault service worker — offline app shell + cached OCR assets */
-const VERSION = 'rv-web-1.1.0';
+const VERSION = 'rv-web-1.2.0';
 const RUNTIME = 'rv-runtime';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './vendor/jsQR.js', './vendor/qrcode.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys()
@@ -17,8 +17,8 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin === location.origin) {
-    // Network first (so updates arrive), fall back to cache when offline.
-    e.respondWith(fetch(req).then(res => {
+    // Network first, bypassing the HTTP cache so updates arrive at once; cached copy when offline.
+    e.respondWith(fetch(req.url, { cache: 'no-cache' }).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
       return res;
     }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('./index.html'))));
