@@ -1,5 +1,5 @@
 /* ReceiptVault service worker — offline app shell + cached OCR assets */
-const VERSION = 'rv-web-1.4.0';
+const VERSION = 'rv-web-1.5.0';
 const RUNTIME = 'rv-runtime';
 const SHELL = ['./', './index.html', './styles.css', './app.js', './vendor/jsQR.js', './vendor/qrcode.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];

@@ -4,7 +4,7 @@
  */
 'use strict';
 
-const APP_VERSION = 'web-1.4.0';
+const APP_VERSION = 'web-1.5.0';
 const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
 const PBKDF2_ITER = 310000;
 const TYPES = [
@@ -1255,10 +1255,63 @@ function barHTML(spent, limit, color) {
   const p = limit > 0 ? spent / limit * 100 : spent > 0 ? 100 : 0;
   return `<div class="bbar"><i style="width:${Math.min(100, p)}%;background:${p > 100 ? 'var(--bad)' : color}"></i></div>`;
 }
+/* ---- year to date ---- */
+function budgetYear(y) {
+  const now = thisMonth(), months = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`);
+  const cats = new Map(); let spent = 0, skipped = 0;
+  const names = {}; for (const k of Object.keys(S.budget.plans).sort()) for (const c of S.budget.plans[k].cats) names[c.id] = c; // latest name wins
+  const rows = months.map((m, i) => {
+    const b = budgetMonth(m); spent = round2(spent + b.spent); skipped += b.noAmount + b.otherCur;
+    for (const c of [...b.cats, { id: '', ...b.none }]) {
+      if (!c.docs.length) continue;
+      const n = names[c.id] || { name: 'Without a category', color: 'var(--muted)' };
+      const e = cats.get(c.id) || { id: c.id, name: n.name, color: n.color, spent: 0, docs: [], by: Array(12).fill(0) };
+      e.spent = round2(e.spent + c.spent); e.by[i] = c.spent; e.docs.push(...c.docs); cats.set(c.id, e);
+    }
+    return { m, spent: b.spent, budget: b.plan?.total || 0, plan: b.plan, future: m > now };
+  });
+  const first = rows.findIndex(r => r.spent > 0), last = y === now.slice(0, 4) ? +now.slice(5) - 1 : 11;
+  // Same days of last year, so an unfinished year is compared fairly.
+  const cut = `${y - 1}-${y === now.slice(0, 4) ? todayISO().slice(5) : '12-31'}`;
+  const before = round2(S.docs.filter(d => d.amount && d.currency === S.budget.currency && d.purchaseDate?.slice(0, 4) === String(y - 1) && d.purchaseDate <= cut).reduce((s, d) => s + +d.amount, 0));
+  return { rows, spent, skipped, before, first, avg: first < 0 ? 0 : round2(spent / (last - first + 1)), cats: [...cats.values()].sort((a, b) => b.spent - a.spent) };
+}
+const segHTML = () => `<div class="seg2 bseg"><button data-bv="month" class="${S.budView === 'year' ? '' : 'on'}">Month</button><button data-bv="year" class="${S.budView === 'year' ? 'on' : ''}">Year</button></div>`;
+function bindSeg() { $$('[data-bv]').forEach(b => b.onclick = () => { S.budView = b.dataset.bv; renderBudget(); }); }
+const whole = n => Math.round(n).toLocaleString('sr-RS') + ' ' + S.budget.currency;
+function renderYear() {
+  setTop('Budget'); const nowY = thisMonth().slice(0, 4), y = S.budYear ||= nowY, d = budgetYear(y), v = $('#view');
+  const sel = d.cats.find(c => c.id === S.budCat) || null; if (!sel) S.budCat = null;
+  const vals = d.rows.map((r, i) => (sel ? sel.by[i] : r.spent)), limits = d.rows.map(r => (r.future ? 0 : sel ? r.plan?.cats.find(c => c.id === sel.id)?.limit || 0 : r.budget));
+  const max = Math.max(...vals, ...limits, 1), pick = S.budPick, diff = d.before ? Math.round((d.spent - d.before) / d.before * 100) : 0;
+  const read = pick == null ? (sel ? `${esc(sel.name)}: ${whole(sel.spent)} this year` : 'Tap a month for details') : `<b>${monthName(d.rows[pick].m, { month: 'long' })}: ${money(vals[pick])}</b>${limits[pick] ? ` of ${money(limits[pick])}` : ''}`;
+  v.innerHTML = `${segHTML()}<div class="bnav"><button id="byPrev" aria-label="Previous year">‹</button><b>${y}</b><button id="byNext" aria-label="Next year" ${y >= nowY ? 'disabled' : ''}>›</button></div>
+    <div class="bhero"><small>${y === nowY ? 'Spent this year so far' : 'Spent in ' + y}</small><div class="big">${whole(d.spent)}</div>
+      <div class="bsub" style="margin-top:0"><span>${d.first < 0 ? 'No receipts with an amount' : `Average ${whole(d.avg)} a month since ${monthName(d.rows[d.first].m, { month: 'long' })}`}</span></div>
+      ${d.before ? `<div class="bsub"><span>${diff === 0 ? 'About the same as' : `${Math.abs(diff)}% ${diff > 0 ? 'more' : 'less'} than`} ${y === nowY ? 'the same period in' : 'in'} ${y - 1}</span></div>` : ''}</div>
+    ${d.first < 0 ? '' : `<div class="gtitle">By month${sel ? ' · ' + esc(sel.name) : ''}</div>
+    <div class="bhero"><div class="ychart">${d.rows.map((r, i) => `<button data-mi="${i}" class="${pick === i ? 'on' : ''}" aria-label="${monthName(r.m)}: ${money(vals[i])}" title="${monthName(r.m)}: ${money(vals[i])}" ${r.future ? 'disabled' : ''}><span class="ycol">${vals[i] ? `<i style="height:${Math.max(1.5, vals[i] / max * 100)}%;background:${sel ? esc(sel.color) : 'var(--accent)'}"></i>` : ''}${limits[i] ? `<u style="bottom:${limits[i] / max * 100}%"></u>` : ''}</span><small>${monthName(r.m, { month: 'short' }).slice(0, 1)}</small></button>`).join('')}</div>
+      <div class="yread"><span>${read}</span>${pick != null ? '<button class="link small" id="byOpen">Open month</button>' : ''}</div>
+      ${limits.some(Boolean) ? '<div class="bsub"><span><u class="ykey"></u>Monthly budget</span></div>' : ''}</div>
+    <div class="gtitle">By category</div>
+    <div class="group">${d.cats.map(c => `<button class="item bcat ${sel === c ? 'sel' : ''}" data-yc="${esc(c.id)}" aria-pressed="${sel === c}"><div class="bline"><span><span class="fdot" style="background:${esc(c.color)}"></span>${esc(c.name)}</span><b>${whole(c.spent)}</b></div>${barHTML(c.spent, d.cats[0].spent, esc(c.color))}<div class="bsub"><span>${Math.round(c.spent / d.spent * 100)}% of spending</span><span>${c.docs.length} receipt${c.docs.length > 1 ? 's' : ''}</span></div></button>`).join('')}</div>
+    ${sel ? `<button class="btn ghost" id="byDocs" style="margin:8px 0">Show ${esc(sel.name)} receipts</button><button class="btn ghost" id="byAll">Show all categories</button>` : '<p class="gnote">Tap a category to see it month by month.</p>'}
+    <details class="ytable"><summary>Show as table</summary><table><thead><tr><th>Month</th><th>Spent</th><th>Budget</th></tr></thead><tbody>${d.rows.map((r, i) => (r.future ? '' : `<tr><td>${monthName(r.m, { month: 'long' })}</td><td>${money(vals[i])}</td><td>${limits[i] ? money(limits[i]) : '—'}</td></tr>`)).join('')}</tbody></table></details>`}
+    ${d.skipped ? `<p class="gnote">${d.skipped} document${d.skipped > 1 ? 's' : ''} without an amount or in another currency ${d.skipped > 1 ? 'are' : 'is'} not counted.</p>` : ''}`;
+  bindSeg();
+  const go = n => { S.budYear = String(+y + n); S.budPick = null; renderYear(); };
+  $('#byPrev').onclick = () => go(-1); $('#byNext').onclick = () => go(1);
+  $$('[data-mi]', v).forEach(b => b.onclick = () => { const i = +b.dataset.mi; S.budPick = pick === i ? null : i; renderYear(); });
+  $$('[data-yc]', v).forEach(b => b.onclick = () => { S.budCat = sel?.id === b.dataset.yc ? null : b.dataset.yc; renderYear(); });
+  $('#byOpen') && ($('#byOpen').onclick = () => { S.budMonth = d.rows[pick].m; S.budView = 'month'; renderBudget(); window.scrollTo(0, 0); });
+  $('#byAll') && ($('#byAll').onclick = () => { S.budCat = null; renderYear(); });
+  $('#byDocs') && ($('#byDocs').onclick = () => docsPage(sel.name, `${y} · spent ${money(sel.spent)}`, sel.docs));
+}
 function renderBudget() {
+  if (S.budget && S.budView === 'year') return renderYear();
   const m = S.budMonth ||= thisMonth(); setTop('Budget', planFor(m) ? '<button class="link" id="bdEdit" style="padding:8px 4px">Edit</button>' : '');
   const v = $('#view');
-  const nav = S.budget ? `<div class="bnav"><button id="bdPrev" aria-label="Previous month">‹</button><b>${monthName(m)}</b><button id="bdNext" aria-label="Next month" ${m >= thisMonth() ? 'disabled' : ''}>›</button></div>` : '';
+  const nav = S.budget ? `${segHTML()}<div class="bnav"><button id="bdPrev" aria-label="Previous month">‹</button><b>${monthName(m)}</b><button id="bdNext" aria-label="Next month" ${m >= thisMonth() ? 'disabled' : ''}>›</button></div>` : '';
   const b = S.budget && budgetMonth(m);
   if (!b?.plan) {
     v.innerHTML = `${nav}<div class="empty">${ICON.doc}<h3>${S.budget ? 'No budget for this month' : 'Plan your month'}</h3><p>Set a monthly amount and split it, for example into food and going out. Receipts with an amount then show what is left.</p><button class="btn primary small" id="bdEdit" style="margin-top:10px">Set budget</button></div>`;
@@ -1272,14 +1325,18 @@ function renderBudget() {
       ${[free > 0 && b.cats.length ? `${money(free)} is not assigned to a category.` : '', b.noAmount ? `${b.noAmount} document${b.noAmount > 1 ? 's have' : ' has'} no amount and ${b.noAmount > 1 ? 'are' : 'is'} not counted.` : '', b.otherCur ? `${b.otherCur} in another currency ${b.otherCur > 1 ? 'are' : 'is'} not counted.` : ''].filter(Boolean).map(t => `<p class="gnote">${t}</p>`).join('')}`;
     $$('[data-cat]', v).forEach(el => el.onclick = () => budgetDocs(m, el.dataset.cat));
   }
+  bindSeg();
   $('#bdEdit').onclick = () => budgetEditor(m);
   $('#bdPrev') && ($('#bdPrev').onclick = () => { S.budMonth = shiftMonth(m, -1); renderBudget(); });
   $('#bdNext') && ($('#bdNext').onclick = () => { S.budMonth = shiftMonth(m, 1); renderBudget(); });
 }
 function budgetDocs(m, id) {
   const b = budgetMonth(m), c = id ? b.cats.find(x => x.id === id) : { ...b.none, name: 'Without a category' };
-  const docs = [...c.docs].sort((a, z) => z.purchaseDate.localeCompare(a.purchaseDate));
-  const close = subPage(esc(c.name), `<p class="muted" style="margin:0 0 12px">${monthName(m)} · spent ${money(c.spent)}${id ? ` of ${money(c.limit)}` : ''}</p>${docs.length ? docs.map(cardHTML).join('') : '<p class="muted center">No receipts yet.</p>'}`);
+  docsPage(c.name, `${monthName(m)} · spent ${money(c.spent)}${id ? ` of ${money(c.limit)}` : ''}`, c.docs);
+}
+function docsPage(title, sub, list) {
+  const docs = [...list].sort((a, z) => z.purchaseDate.localeCompare(a.purchaseDate));
+  const close = subPage(esc(title), `<p class="muted" style="margin:0 0 12px">${sub}</p>${docs.length ? docs.map(cardHTML).join('') : '<p class="muted center">No receipts yet.</p>'}`);
   $('#subBack').textContent = '‹ Back';
   $$('#sub [data-open]').forEach(el => el.onclick = () => { close(); openDetail(el.dataset.open); });
 }
